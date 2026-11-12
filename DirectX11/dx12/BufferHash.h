@@ -124,6 +124,11 @@ struct Dx12BufferUpload {
 // records to the list's writes.
 void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src,
 		UINT64 src_offset, UINT64 bytes);
+// While a pose is captured (DrawPath.cpp), what the game uploads is shown to
+// it as well: one of these copies fills the bone matrices of a mesh. src is an
+// upload buffer with the range inside it.
+extern volatile bool dx12_pose_capture;
+void Dx12PoseNoteUpload(ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src, UINT64 src_offset, UINT64 bytes);
 // Likewise for CopyResource, which does nothing unless both are buffers
 void Dx12CopyBuffer(Dx12ListBufferWrites *writes, ID3D12Resource *dst, ID3D12Resource *src);
 // For the queue proxy, for each list it executes, in order, every time, with

@@ -677,6 +677,11 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 		return;
 	}
 
+	// Before what is rewritten every frame is left alone below: the bones
+	// of a mesh are
+	if (dx12_pose_capture)
+		Dx12PoseNoteUpload(dst, dst_offset, src, src_offset, bytes);
+
 	if (!note_write(dst, dst_offset, bytes, false, &write.version)) {
 		InterlockedIncrement64(&dx12_buffer_stats.dynamic);
 		add_write(writes, &write);
