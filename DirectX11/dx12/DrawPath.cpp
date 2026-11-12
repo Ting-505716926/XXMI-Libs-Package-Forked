@@ -4445,6 +4445,305 @@ static void finish_skin_dumps()
 	}
 }
 
+// -----------------------------------------------------------------------------
+// Pose capture
+//
+// For looking at a mod's mesh outside the game in a pose of the game: on a key
+// ([Hunting] capture_dx12_pose), or when a file named request turns up in
+// dx12_poses, the bone matrices of every mesh the game skins are written to a
+// folder of their own under dx12_poses, with what tells the meshes apart: the
+// hashes a mod matches their weights and vertices by.
+//
+// The dispatch that skins has the matrices in a buffer at t2, which the game
+// fills from an upload buffer every frame. They are taken from that upload as
+// it is recorded (Dx12PoseNoteUpload, on the threads recording), not read back
+// from the GPU: no list of ours touches the game's buffer for it. Uploads and
+// dispatches are kept for a few frames and put together at the end, as the two
+// may be recorded to different lists in either order.
+
+volatile bool dx12_pose_capture;
+
+const UINT POSE_CAPTURE_FRAMES = 3;
+// 4096 matrices of 64 bytes
+const UINT64 POSE_MAX_UPLOAD = 1 << 18;
+const UINT64 POSE_MAX_BYTES = 128 << 20;
+
+struct PoseUpload {
+	// A key, like PoseSkin::bones
+	ID3D12Resource *dst;
+	UINT64 offset;
+	UINT frame;
+	std::vector<BYTE> data;
+};
+
+struct PoseSkin {
+	UINT64 source_va, weights_va, output_va, shader;
+	// As the engine has them for vb0 and vb2 of the draw it is shown, which
+	// is what the sections of a mod match. 0 for none.
+	uint32_t vertices_hash, weights_hash;
+	UINT count, stride, weight_stride;
+	// The buffer of the matrices. A key, not dereferenced once the dispatch
+	// is over.
+	ID3D12Resource *bones;
+	UINT64 bones_bytes;
+	UINT bones_first, bones_count, bones_stride;
+	UINT frame;
+	bool modded, mappable;
+	// The matrices, where the game keeps them in memory the CPU reads
+	std::vector<BYTE> mapped;
+};
+
+static SRWLOCK pose_lock = SRWLOCK_INIT;
+// With pose_lock
+static std::vector<PoseUpload> pose_uploads;
+static UINT64 pose_upload_bytes;
+// With the lock of Bridge.h
+static std::vector<PoseSkin> pose_skins;
+static UINT pose_frames_left;
+static volatile LONG pose_requested;
+
+void Dx12RequestPoseCapture()
+{
+	InterlockedExchange(&pose_requested, 1);
+}
+
+// The same asked for without the key: by a file named request in dx12_poses,
+// which a viewer makes while the game runs. Deleting it is the test for it.
+static void take_pose_request_file()
+{
+	static wchar_t path[MAX_PATH];
+	static bool looked;
+
+	if (!looked) {
+		looked = true;
+		if (!GetModuleFileName(migoto_handle, path, MAX_PATH))
+			return;
+		wcsrchr(path, L'\\')[1] = 0;
+		if (wcscat_s(path, L"dx12_poses\\request"))
+			path[0] = 0;
+	}
+	if (path[0] && DeleteFileW(path))
+		Dx12RequestPoseCapture();
+}
+
+// Without the lock of Bridge.h, for Dx12CopyBufferRegion: src is an upload
+// buffer of the game and the range is within it
+void Dx12PoseNoteUpload(ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src, UINT64 src_offset, UINT64 bytes)
+{
+	PoseUpload upload;
+	BYTE *data = NULL;
+
+	// Matrices are 16 floats, or 12
+	if (bytes > POSE_MAX_UPLOAD || bytes % 16)
+		return;
+	if (FAILED(src->Map(0, NULL, (void**)&data)) || !data)
+		return;
+	upload.dst = dst;
+	upload.offset = dst_offset;
+	upload.frame = dx12_frame;
+	upload.data.assign(data + src_offset, data + src_offset + bytes);
+	src->Unmap(0, NULL);
+
+	AcquireSRWLockExclusive(&pose_lock);
+	if (dx12_pose_capture && pose_upload_bytes + bytes <= POSE_MAX_BYTES) {
+		pose_upload_bytes += bytes;
+		pose_uploads.push_back(std::move(upload));
+	}
+	ReleaseSRWLockExclusive(&pose_lock);
+}
+
+// With the scope of a dispatch that skins open, once the engine has seen it
+static void note_pose_skin(Dx12GraphicsCommandList *list, const SkinDispatch *skin, UINT64 shader)
+{
+	const Dx12RootSignatureInfo *signature = Dx12ListRootSignature(list, true);
+	Dx12DescriptorSlot view = {};
+	Dx12ResourceInfo info;
+	Published *entry;
+	PoseSkin pose;
+	UINT64 elements, start, bytes;
+	BYTE *data = NULL;
+
+	if (pose_skins.size() >= 8192)
+		return;
+
+	pose.source_va = skin->source_va;
+	pose.weights_va = skin->weights_va;
+	pose.output_va = skin->output_va;
+	pose.shader = shader;
+	pose.vertices_hash = pose.weights_hash = 0;
+	pose.count = skin->count;
+	pose.stride = skin->stride;
+	pose.weight_stride = skin->weight_stride;
+	pose.bones = NULL;
+	pose.bones_bytes = 0;
+	pose.bones_first = pose.bones_count = pose.bones_stride = 0;
+	pose.frame = dx12_frame;
+	pose.modded = scope && scope->mod_skinned;
+	pose.mappable = false;
+
+	entry = publish_buffer(skin->weights_va, (UINT64)skin->count * skin->weight_stride, PUBLISHED_SKIN_BUFFER, skin->weight_stride, NULL);
+	if (entry)
+		pose.weights_hash = published_hash(entry->resource);
+	entry = publish_buffer(skin->source_va, (UINT64)skin->count * skin->stride, PUBLISHED_SKIN_BUFFER, skin->stride, NULL);
+	if (entry)
+		pose.vertices_hash = published_hash(entry->resource);
+
+	// D3D12_SRV_DIMENSION_BUFFER is 1
+	if (signature && Dx12ResolveRegister(&list->mState, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, &view)
+	    && view.resource && view.dimension == 1 && view.size
+	    && Dx12GetResourceInfo(view.resource, &info) && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		elements = view.offset + view.size;
+		pose.bones = view.resource;
+		pose.bones_bytes = info.desc.Width;
+		pose.bones_first = (UINT)view.offset;
+		pose.bones_count = view.size;
+		// A float4x4 each, as the shader declares them: the view says how
+		// many, not how large, and need not be of the whole buffer. Only
+		// where the buffer cannot hold that many is it taken as skin_view
+		// takes a view of a whole buffer.
+		pose.bones_stride = 64;
+		if (elements * 64 > info.desc.Width && !(info.desc.Width % elements) && info.desc.Width / elements >= 16)
+			pose.bones_stride = (UINT)(info.desc.Width / elements);
+		pose.mappable = info.cpu_accessible && info.heap_type != D3D12_HEAP_TYPE_READBACK;
+
+		// The game has the buffer bound for the dispatch it is recording,
+		// so it is there to be mapped
+		start = (UINT64)pose.bones_first * pose.bones_stride;
+		bytes = (UINT64)pose.bones_count * pose.bones_stride;
+		if (pose.mappable && start <= info.desc.Width && bytes <= info.desc.Width - start && bytes <= POSE_MAX_UPLOAD
+		    && SUCCEEDED(view.resource->Map(0, NULL, (void**)&data)) && data) {
+			pose.mapped.assign(data + start, data + start + bytes);
+			view.resource->Unmap(0, NULL);
+		}
+	}
+	pose_skins.push_back(std::move(pose));
+}
+
+// Writes pose.txt, a line per mesh, and the matrices of each as they were
+// uploaded: bones * bone_stride bytes
+static void finish_pose_capture()
+{
+	std::vector<PoseUpload> uploads;
+	std::unordered_set<UINT64> seen;
+	std::vector<size_t> kept;
+	wchar_t dir[MAX_PATH], path[MAX_PATH];
+	FILE *index = NULL, *file;
+	SYSTEMTIME now;
+	char name[96];
+	UINT written = 0;
+	size_t i, k;
+
+	dx12_pose_capture = false;
+	InterlockedExchange(&pose_requested, 0);
+	AcquireSRWLockExclusive(&pose_lock);
+	uploads.swap(pose_uploads);
+	pose_upload_bytes = 0;
+	ReleaseSRWLockExclusive(&pose_lock);
+
+	// The last dispatch of each mesh, in the order the game made them. Two of
+	// the same mesh skinned to different places are two characters.
+	for (i = pose_skins.size(); i-- > 0;) {
+		const PoseSkin *skin = &pose_skins[i];
+
+		if (seen.insert(skin->source_va * 0x9e3779b97f4a7c15ull ^ skin->weights_va * 0xff51afd7ed558ccdull ^ skin->output_va).second)
+			kept.push_back(i);
+	}
+	std::reverse(kept.begin(), kept.end());
+
+	GetLocalTime(&now);
+	if (GetModuleFileName(migoto_handle, dir, MAX_PATH)) {
+		wcsrchr(dir, L'\\')[1] = 0;
+		if (!wcscat_s(dir, L"dx12_poses")) {
+			CreateDirectoryW(dir, NULL);
+			if (swprintf_s(path, L"\\pose-%04u%02u%02u-%02u%02u%02u", now.wYear, now.wMonth, now.wDay,
+					now.wHour, now.wMinute, now.wSecond) > 0 && !wcscat_s(dir, path)) {
+				CreateDirectoryW(dir, NULL);
+				if (swprintf_s(path, L"%ls\\pose.txt", dir) > 0)
+					_wfopen_s(&index, path, L"wb");
+			}
+		}
+	}
+	if (!index) {
+		LogOverlay(LOG_WARNING, "Pose capture: unable to write to the dx12_poses folder\n");
+		pose_skins.clear();
+		return;
+	}
+
+	fprintf(index, "# XXMI DX12 pose capture 1\n");
+	fprintf(index, "capture frame=%u frames=%u meshes=%Iu uploads=%Iu\n", dx12_frame, POSE_CAPTURE_FRAMES, kept.size(), uploads.size());
+	for (k = 0; k < kept.size(); k++) {
+		const PoseSkin *skin = &pose_skins[kept[k]];
+		UINT64 start = (UINT64)skin->bones_first * skin->bones_stride;
+		UINT64 bytes = (UINT64)skin->bones_count * skin->bones_stride;
+		UINT upload_frame = skin->frame, uploads_seen = 0;
+		const char *source = "none";
+		const BYTE *data = NULL;
+
+		if (!skin->mapped.empty()) {
+			data = skin->mapped.data();
+			source = "mapped";
+		} else if (skin->bones && bytes) {
+			// The last upload that covers the matrices of the view
+			for (i = uploads.size(); i-- > 0;) {
+				const PoseUpload *upload = &uploads[i];
+
+				if (upload->dst != skin->bones)
+					continue;
+				uploads_seen++;
+				if (!data && upload->offset <= start && upload->data.size() >= bytes
+				    && start - upload->offset <= upload->data.size() - bytes) {
+					data = upload->data.data() + (start - upload->offset);
+					upload_frame = upload->frame;
+					source = "upload";
+				}
+			}
+		}
+
+		fprintf(index, "mesh weights=%08x vertices=%08x count=%u stride=%u weight_stride=%u shader=%016llx modded=%u frame=%u "
+			"bones=%u bone_stride=%u bone_first=%u bytes=%llu bone_buffer=%llu mappable=%u uploads_seen=%u source=%s",
+			skin->weights_hash, skin->vertices_hash, skin->count, skin->stride, skin->weight_stride, skin->shader,
+			skin->modded, skin->frame, skin->bones_count, skin->bones_stride, skin->bones_first, bytes, skin->bones_bytes,
+			skin->mappable, uploads_seen, source);
+		if (data) {
+			file = NULL;
+			sprintf_s(name, "bones_%08x_%u_%Iu.bin", skin->weights_hash, skin->bones_count, k);
+			if (swprintf_s(path, L"%ls\\%S", dir, name) > 0 && !_wfopen_s(&file, path, L"wb") && file) {
+				fwrite(data, 1, (size_t)bytes, file);
+				fclose(file);
+				fprintf(index, " upload_frame=%u file=%s", upload_frame, name);
+				written++;
+			}
+		}
+		fprintf(index, "\n");
+	}
+	fclose(index);
+
+	LogOverlay(LOG_INFO, "Pose capture: the bones of %u of %Iu skinned meshes were written to %S\n", written, kept.size(), dir);
+	Dx12LogInfo("capture_dx12_pose - the bones of %u of %Iu skinned meshes were written to %S\n", written, kept.size(), dir);
+	pose_skins.clear();
+}
+
+// Once per present, with the lock of Bridge.h held
+static void pose_capture_presented()
+{
+	if (pose_frames_left) {
+		if (!--pose_frames_left)
+			finish_pose_capture();
+		return;
+	}
+	if (!InterlockedExchange(&pose_requested, 0))
+		return;
+
+	pose_skins.clear();
+	AcquireSRWLockExclusive(&pose_lock);
+	pose_uploads.clear();
+	pose_upload_bytes = 0;
+	ReleaseSRWLockExclusive(&pose_lock);
+	pose_frames_left = POSE_CAPTURE_FRAMES;
+	dx12_pose_capture = true;
+	Dx12LogInfo("capture_dx12_pose - keeping what is skinned for %u frames\n", POSE_CAPTURE_FRAMES);
+}
+
 // A mod's vertex buffer is drawn with the game's pipeline state, whose input
 // layout is that of the D3D12 renderer's own buffer. Where the D3D11 renderer
 // the mod was made for lays its vertices out differently, the mod's come out
@@ -6262,11 +6561,12 @@ static void remember_draw(const DrawMemoKey *key, const DrawStamps *stamps)
 }
 
 // A frame being analysed has the dumps of the command lists do something,
-// which the filter takes them not to
+// which the filter takes them not to. While a pose is captured every dispatch
+// that skins is stopped for, see note_pose_skin.
 static bool settings_slow()
 {
 	return G->hunting == HUNTING_MODE_ENABLED || !G->fix_enabled || G->track_region_hashes || G->track_implicit_index_buffers
-	    || G->analyse_frame;
+	    || G->analyse_frame || dx12_pose_capture;
 }
 
 // Without the lock: whether the command lists of the pipeline would do nothing
@@ -6798,6 +7098,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 			if (G->dx12_dump_hashes)
 				dump_skin_source(&skin, hashes[DX12_STAGE_VS]);
 		}
+		if (dx12_pose_capture)
+			note_pose_skin(list, &skin, hashes[DX12_STAGE_VS]);
 		dx12_shim->hacker_context->Dx12AfterDraw(draw);
 
 		prime_filter(pipeline);
@@ -7018,6 +7320,11 @@ void Dx12DrawPathFramePresented()
 	update_reaches();
 	if (!skin_dumps.empty())
 		finish_skin_dumps();
+	// Twice a second or so
+	if (!(dx12_frame % 32))
+		take_pose_request_file();
+	if (pose_frames_left || pose_requested)
+		pose_capture_presented();
 	// Of the frame that ended, whose count the engine has reset
 	InterlockedExchange(&fast_draws_pending, 0);
 

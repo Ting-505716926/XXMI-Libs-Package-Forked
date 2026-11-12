@@ -1282,6 +1282,12 @@ static void ToggleDx12Mods(HackerDevice *device, void *private_data)
 		Dx12ToggleMods();
 }
 
+static void CaptureDx12Pose(HackerDevice *device, void *private_data)
+{
+	if (dx12_shim)
+		Dx12RequestPoseCapture();
+}
+
 static void _AnalyseFrameStop()
 {
 	G->analyse_frame = false;
@@ -2084,6 +2090,9 @@ void ParseHuntingSection()
 	// For comparing a D3D12 game with and without what mods do to it.
 	// Like reload_config this is not only for hunting.
 	RegisterIniKeyBinding(L"Hunting", L"disable_dx12_mods", ToggleDx12Mods, NULL, noRepeat, NULL);
+	// For an offline viewer of mods: writes the bone matrices of what a
+	// D3D12 game skins to dx12_poses. Not only for hunting either.
+	RegisterIniKeyBinding(L"Hunting", L"capture_dx12_pose", CaptureDx12Pose, NULL, noRepeat, NULL);
 
 	// We're interested in performance measurements even in release mode
 	// (possibly even especially in release mode), particularly if we want

@@ -131,6 +131,12 @@ void Dx12ModsFaulted(HRESULT hr);
 // gave it to ShaderFixes, for dxc or a disassembler to take from there
 void Dx12DumpMarkedShader(UINT64 hash, const char *type);
 
+// For the key that captures a pose: over the next few frames the bone matrices
+// of every mesh the game skins are written to a folder under dx12_poses, for
+// an offline viewer to pose a mod's mesh with. From any thread. A file named
+// request in dx12_poses asks for the same.
+void Dx12RequestPoseCapture();
+
 // The engine's half of a scope, for a draw that is not on a D3D12 list: of a
 // Vulkan game (vk/VkDrawPath), which answers what the functions below are
 // asked while it has one open. With the lock of Bridge.h held.

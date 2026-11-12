@@ -179,6 +179,11 @@ one per slot; the batch time remains inclusive of descriptor and image lookup.
   fixed list. A D3D12 debug layer error also fails the mode. It then runs
   `queuelife`, `queuegone` and `devicelife`.
 - `try.sh <mode> [frames] [args]`: runs one mode.
+- `pose.sh`: checks the pose capture (`capture_dx12_pose`). It asks for one
+  with a request file while `skin.exe pose_at=1` writes the bones every frame,
+  once for a mesh with a mod and a second mesh without one, and once for a
+  rigid mesh. `pose_check.py` compares the folder written under `dx12_poses`
+  with what was uploaded.
 - `skin.exe fault_at=N` in a run folder made with
   `Rendering.dx12_debug_layer=0 Rendering.dx12_dred=1`: a page fault at frame
   N. The log has the `dx12_dred` report. The debug layer stops the program

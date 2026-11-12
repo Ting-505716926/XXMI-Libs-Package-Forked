@@ -7,7 +7,7 @@
 // skinned there: the game mesh is a small square on the left, the mod's a
 // wide bar on the right.
 //
-// skin.exe [frames=120] [nodll] [deform] [dump=file.bmp] [queuelife] [queuegone] [devicelife] [second] [others=N] [second_at=N] [drawfirst] [unhashed] [reuse_at=N] [replace_at=N] [reupload_at=N] [fault_at=N] [stall_at=N] [rs11] [place] [noheap] [bindings]
+// skin.exe [frames=120] [nodll] [deform] [dump=file.bmp] [queuelife] [queuegone] [devicelife] [second] [others=N] [second_at=N] [drawfirst] [unhashed] [reuse_at=N] [replace_at=N] [reupload_at=N] [fault_at=N] [stall_at=N] [rs11] [place] [noheap] [bindings] [pose_at=N]
 // Prints what is drawn where the game's and the mod's meshes go. Exits with 1
 // when D3D12 fails, an argument is unknown or a lifetime case goes wrong.
 // queuelife: before that, does what RTSS did to ZZZ: holds a queue by an
@@ -48,6 +48,10 @@
 // use no descriptor tables, so only a mod's shaders can need a view heap.
 // bindings: adds a 768-byte vertex constant buffer with distinct values in
 // its 256-byte regions, and a pixel SRV at t0 for binding checks.
+// pose_at=N: from frame N on the bones are written again every frame by a
+// copy from upload memory, as a game animating a mesh writes them, with the
+// frame number in a float the shader does not read: for pose.sh, which has
+// a pose captured meanwhile and checks what was written.
 
 #include <windows.h>
 #include "../common/window.h"
@@ -316,7 +320,7 @@ int main(int argc, char **argv)
 {
 	UINT frame_count = 120, i, f;
 	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, device_life = false, second = false;
-	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
+	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0, pose_at = 0;
 	bool draw_first = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
 	const char *dump = NULL;
 	HMODULE dll = NULL;
@@ -339,6 +343,7 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "reupload_at=", 12)) reupload_at = atoi(argv[a] + 12);
 		else if (!strncmp(argv[a], "fault_at=", 9)) fault_at = atoi(argv[a] + 9);
 		else if (!strncmp(argv[a], "stall_at=", 9)) stall_at = atoi(argv[a] + 9);
+		else if (!strncmp(argv[a], "pose_at=", 8)) pose_at = atoi(argv[a] + 8);
 		else if (!strcmp(argv[a], "rs11")) signature_1_1 = true;
 		else if (!strcmp(argv[a], "place")) place_vector = true;
 		else if (!strcmp(argv[a], "noheap")) no_heap = true;
@@ -643,6 +648,7 @@ int main(int argc, char **argv)
 	std::vector<UINT> rigid_weights(GAME_VERTICES, 0);
 	ID3D12Resource *weight_buffer = rigid ? upload(list, &staging, rigid_weights.data(), rigid_weights.size() * sizeof(UINT), read) : (unhashed ? upload_unhashed : upload)(list, &staging, weights.data(), weights.size() * sizeof(Weight), read);
 	ID3D12Resource *bone_buffer = upload(list, &staging, bones, sizeof(bones), read);
+	ID3D12Resource *bone_staging = staging.back();
 	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
 	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
 	if (reupload_at)
@@ -816,6 +822,17 @@ int main(int argc, char **argv)
 			transition(list, vertex_buffer, read, D3D12_RESOURCE_STATE_COPY_DEST);
 			list->CopyBufferRegion(vertex_buffer, 0, staging[0], 0, vertices.size() * sizeof(Vertex));
 			transition(list, vertex_buffer, D3D12_RESOURCE_STATE_COPY_DEST, read);
+		}
+		if (pose_at && f >= pose_at) {
+			void *cpu;
+
+			bones[0] = 1.0f + f;
+			CHECK(bone_staging->Map(0, NULL, &cpu));
+			memcpy(cpu, bones, sizeof(bones));
+			bone_staging->Unmap(0, NULL);
+			transition(list, bone_buffer, read, D3D12_RESOURCE_STATE_COPY_DEST);
+			list->CopyBufferRegion(bone_buffer, 0, bone_staging, 0, sizeof(bones));
+			transition(list, bone_buffer, D3D12_RESOURCE_STATE_COPY_DEST, read);
 		}
 		if (reupload_at && (f == reupload_at || f == 2 * reupload_at)) {
 			transition(list, index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
